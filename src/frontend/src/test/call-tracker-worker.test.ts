@@ -131,6 +131,14 @@ class FakeD1 {
             row.status = "candidate";
             row.matched_call_uuid = String(callUuid);
           }
+        } else if (sql.startsWith("UPDATE call_ringing_events SET click_id=NULL")) {
+          const [uuid] = values;
+          const row = db.ringingEvents.get(String(uuid));
+          if (row && row.attribution_status !== "verified") Object.assign(row, {
+            click_id: null, clickflare_click_id: null, did_assignment_id: null,
+            matched_intent_id: null, attribution_status: "unmatched",
+            attribution_method: "no_verified_click_transport",
+          });
         } else if (sql.startsWith("INSERT INTO clickflare_conversions")) {
           const [conversionId, callUuid, clickFlareId, payout, conversionType] = values;
           if (!db.clickflareConversions.has(String(callUuid))) {
@@ -533,6 +541,9 @@ describe("call-tracker FreeSWITCH ringing conversion", () => {
     try {
       worker.scheduled({ scheduledTime: Date.now(), cron: "* * * * *" }, { DB: db as unknown as CallTrackerEnv["DB"], TRAFFICSTARS_POSTBACK_ENABLED: "true", TRAFFICSTARS_POSTBACK_KEY: "test-postback-key" }, { waitUntil(promise) { scheduledWork = promise; } });
       await scheduledWork;
+      const query = db.statements.find((statement) => statement.startsWith("SELECT call_uuid,click_id,attribution_status,attribution_method FROM call_ringing_events WHERE postback_status='failed'"));
+      expect(query).toContain("attribution_status='verified'");
+      expect(query).toContain("attribution_method='signed_call_session'");
       expect(fetchMock).not.toHaveBeenCalled();
       expect(db.ringingEvents.get(callUuid)).toMatchObject({ postback_status: "failed", postback_attempt_count: 1 });
     } finally { vi.unstubAllGlobals(); }
@@ -686,8 +697,8 @@ describe("single public-number safeguards", () => {
   });
 });
 
-describe("call-tracker single-number intent candidates", () => {
-  it("records a unique single-number intent as a candidate but never sends a ClickFlare conversion", async () => {
+describe("shared-DID fail-closed call attribution", () => {
+  it("does not link even one nearby paid phone intent to a ringing call", async () => {
     const db = new FakeD1();
     db.clicks.set("traffic-click-paid", {
       click_id: "traffic-click-paid",
@@ -697,6 +708,106 @@ describe("call-tracker single-number intent candidates", () => {
     db.intents.set("intent-paid-123", {
       intent_id: "intent-paid-123", click_id: "traffic-click-paid",
       created_at: "2026-11-21T16:41:30.000Z", status: "open",
+    });
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const response = await worker.fetch(new Request("https://tracker.example/v1/calls/ringing", {
+        method: "POST",
+        headers: { authorization: "Bearer test-secret", "content-type": "application/json" },
+        body: JSON.stringify({
+          call_uuid: callUuid, destination: "+1-888-564-9049", agent_extension: "1001",
+          ringing_at: "2026-11-21T16:42:10.000Z",
+        }),
+      }), {
+        DB: db as unknown as CallTrackerEnv["DB"],
+        CALL_INGEST_SECRET: "test-secret",
+        CLICKFLARE_POSTBACK_ENABLED: "true",
+        TRAFFICSTARS_POSTBACK_ENABLED: "true",
+        TRAFFICSTARS_POSTBACK_KEY: "test-postback-key",
+      });
+      expect(response.status).toBe(202);
+      expect(await response.json()).toMatchObject({
+        click_id: null, clickflare_click_id: null,
+        attribution: "unmatched", attribution_method: "no_verified_click_transport",
+        clickflare_postback_sent: false, clickflare_postback_status: "unattributed",
+        postback_sent: false, postback_status: "unattributed",
+      });
+      expect(db.intents.get("intent-paid-123")?.status).toBe("open");
+      expect(db.intents.get("intent-paid-123")).not.toHaveProperty("matched_call_uuid");
+      expect(db.ringingEvents.get(callUuid)).toMatchObject({
+        click_id: null, clickflare_click_id: null, matched_intent_id: null,
+        attribution_status: "unmatched", attribution_method: "no_verified_click_transport",
+      });
+      expect(db.calls.get(callUuid)).toMatchObject({
+        click_id: null, clickflare_click_id: null, matched_intent_id: null,
+        attribution_status: "unmatched", acceptance_reason: "agent_leg_ringing",
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(db.clickflareConversions.size).toBe(0);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("downgrades legacy timestamp candidates and clears their unverified click IDs", async () => {
+    const db = new FakeD1();
+    db.ringingEvents.set(callUuid, {
+      call_uuid: callUuid,
+      destination: "+1-888-564-9049",
+      agent_extension: "1001",
+      ringing_at: "2026-11-21T16:42:10.000Z",
+      click_id: "old-time-window-click",
+      clickflare_click_id: "old-time-window-cf",
+      attribution_status: "candidate",
+      attribution_method: "single_number_unique_intent_window",
+      matched_intent_id: "old-intent",
+    });
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const response = await worker.fetch(new Request("https://tracker.example/v1/calls/ringing", {
+        method: "POST",
+        headers: { authorization: "Bearer test-secret", "content-type": "application/json" },
+        body: JSON.stringify({
+          call_uuid: callUuid, destination: "+1-888-564-9049", agent_extension: "1001",
+          ringing_at: "2026-11-21T16:42:10.000Z",
+        }),
+      }), {
+        DB: db as unknown as CallTrackerEnv["DB"],
+        CALL_INGEST_SECRET: "test-secret",
+        CLICKFLARE_POSTBACK_ENABLED: "true",
+        TRAFFICSTARS_POSTBACK_ENABLED: "true",
+        TRAFFICSTARS_POSTBACK_KEY: "test-postback-key",
+      });
+      expect(response.status).toBe(202);
+      expect(await response.json()).toMatchObject({
+        duplicate: true, click_id: null, clickflare_click_id: null,
+        attribution: "unmatched", attribution_method: "no_verified_click_transport",
+        clickflare_postback_sent: false, postback_sent: false,
+      });
+      expect(db.ringingEvents.get(callUuid)).toMatchObject({
+        click_id: null, clickflare_click_id: null, matched_intent_id: null,
+        attribution_status: "unmatched", attribution_method: "no_verified_click_transport",
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(db.clickflareConversions.size).toBe(0);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("sends ClickFlare payout as exactly $15 only for a provider-verified call reference", async () => {
+    const db = new FakeD1();
+    db.ringingEvents.set(callUuid, {
+      call_uuid: callUuid,
+      destination: "+1-888-564-9049",
+      agent_extension: "1001",
+      ringing_at: "2026-11-21T16:42:10.000Z",
+      goal_id: "6487",
+      click_id: "traffic-click-provider-verified",
+      clickflare_click_id: "cf-click-provider-verified",
+      attribution_status: "verified",
+      attribution_method: "telxio_click_reference",
+      matched_intent_id: null,
+      postback_status: "not_sent",
+      postback_attempt_count: 0,
     });
     const fetchMock = vi.fn().mockResolvedValue(new Response("ok", { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
@@ -708,53 +819,28 @@ describe("call-tracker single-number intent candidates", () => {
           call_uuid: callUuid, destination: "+1-888-564-9049", agent_extension: "1001",
           ringing_at: "2026-11-21T16:42:10.000Z",
         }),
-      }), { DB: db as unknown as CallTrackerEnv["DB"], CALL_INGEST_SECRET: "test-secret", CLICKFLARE_POSTBACK_ENABLED: "true" });
+      }), {
+        DB: db as unknown as CallTrackerEnv["DB"],
+        CALL_INGEST_SECRET: "test-secret",
+        CLICKFLARE_POSTBACK_ENABLED: "true",
+      });
       expect(response.status).toBe(202);
       expect(await response.json()).toMatchObject({
-        click_id: "traffic-click-paid", clickflare_click_id: "cf-click-paid",
-        attribution: "candidate", attribution_method: "single_number_unique_intent_window",
-        clickflare_postback_sent: false, clickflare_postback_status: "unattributed",
+        attribution: "verified", attribution_method: "telxio_click_reference",
+        clickflare_postback_sent: true, clickflare_postback_status: "sent",
       });
-      expect(db.intents.get("intent-paid-123")).toMatchObject({ status: "candidate", matched_call_uuid: callUuid });
-      expect(db.calls.get(callUuid)).toMatchObject({
-        click_id: "traffic-click-paid", clickflare_click_id: "cf-click-paid",
-        matched_intent_id: "intent-paid-123", acceptance_reason: "agent_leg_ringing",
-      });
-      expect(fetchMock).not.toHaveBeenCalled();
-      expect(db.clickflareConversions.size).toBe(0);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const postbackUrl = new URL(String(fetchMock.mock.calls[0][0]));
+      expect(postbackUrl.origin + postbackUrl.pathname).toBe("https://globalvisitlog.com/cf/cv");
+      expect(postbackUrl.searchParams.get("click_id")).toBe("cf-click-provider-verified");
+      expect(postbackUrl.searchParams.get("payout")).toBe("15");
+      expect(postbackUrl.searchParams.get("txid")).toBe(callUuid);
+      expect(postbackUrl.searchParams.get("ct")).toBe("call");
+      expect(db.clickflareConversions.get(callUuid)).toMatchObject({ payout: "15", status: "sent" });
     } finally { vi.unstubAllGlobals(); }
   });
 
-  it("does not match when another inbound ring happened after the paid phone intent", async () => {
-    const db = new FakeD1();
-    db.clicks.set("traffic-click-overlap", {
-      click_id: "traffic-click-overlap",
-      expires_at: "2026-11-22T00:00:00.000Z",
-      clickflare_click_id: "cf-click-overlap",
-    });
-    db.intents.set("intent-overlap-123", {
-      intent_id: "intent-overlap-123", click_id: "traffic-click-overlap",
-      created_at: "2026-11-21T16:41:30.000Z", status: "open",
-    });
-    db.ringingEvents.set("previous-call-uuid", {
-      call_uuid: "previous-call-uuid", ringing_at: "2026-11-21T16:41:55.000Z",
-    });
-    const response = await worker.fetch(new Request("https://tracker.example/v1/calls/ringing", {
-      method: "POST", headers: { authorization: "Bearer test-secret", "content-type": "application/json" },
-      body: JSON.stringify({
-        call_uuid: callUuid, destination: "+1-888-564-9049", agent_extension: "1001",
-        ringing_at: "2026-11-21T16:42:10.000Z",
-      }),
-    }), { DB: db as unknown as CallTrackerEnv["DB"], CALL_INGEST_SECRET: "test-secret", CLICKFLARE_POSTBACK_ENABLED: "true" });
-    expect(await response.json()).toMatchObject({
-      click_id: null, clickflare_click_id: null, attribution: "ambiguous",
-      attribution_method: "multiple_calls_after_click_intent", clickflare_postback_sent: false,
-    });
-    expect(db.intents.get("intent-overlap-123")?.status).toBe("open");
-    expect(db.clickflareConversions.size).toBe(0);
-  });
-
-  it("leaves multiple recent paid phone intents ambiguous", async () => {
+  it("leaves all nearby intents untouched when several paid phone intents exist", async () => {
     const db = new FakeD1();
     db.clicks.set("traffic-a", { click_id: "traffic-a", expires_at: "2026-11-22T00:00:00.000Z", clickflare_click_id: "cf-a" });
     db.clicks.set("traffic-b", { click_id: "traffic-b", expires_at: "2026-11-22T00:00:00.000Z", clickflare_click_id: "cf-b" });
@@ -768,26 +854,10 @@ describe("call-tracker single-number intent candidates", () => {
       }),
     }), { DB: db as unknown as CallTrackerEnv["DB"], CALL_INGEST_SECRET: "test-secret" });
     expect(await response.json()).toMatchObject({
-      click_id: null, attribution: "ambiguous", attribution_method: "multiple_recent_click_intents",
+      click_id: null, attribution: "unmatched", attribution_method: "no_verified_click_transport",
     });
-    expect(db.clickflareConversions.size).toBe(0);
-  });
-
-  it("does not create ClickFlare conversions when single-number attribution is unmatched", async () => {
-    const db = new FakeD1();
-    const response = await worker.fetch(new Request("https://tracker.example/v1/calls/ringing", {
-      method: "POST",
-      headers: { authorization: "Bearer test-secret", "content-type": "application/json" },
-      body: JSON.stringify({
-        call_uuid: "4d7c2a1f-2e4a-4f3e-a5d8-1a2b3c4d5e6f",
-        destination: "+1-888-564-9049",
-        agent_extension: "1001",
-        ringing_at: new Date().toISOString(),
-      }),
-    }), { DB: db as unknown as CallTrackerEnv["DB"], CALL_INGEST_SECRET: "test-secret", CLICKFLARE_POSTBACK_ENABLED: "true" });
-    expect(response.status).toBe(202);
-    expect(await response.json()).toMatchObject({ attribution: "unmatched", clickflare_postback_status: "unattributed" });
-    expect(db.ringingEvents.get("4d7c2a1f-2e4a-4f3e-a5d8-1a2b3c4d5e6f")).toMatchObject({ destination: "18885649049" });
+    expect(db.intents.get("intent-a-123456")?.status).toBe("open");
+    expect(db.intents.get("intent-b-123456")?.status).toBe("open");
     expect(db.clickflareConversions.size).toBe(0);
   });
 });

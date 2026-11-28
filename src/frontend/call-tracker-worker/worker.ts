@@ -140,72 +140,33 @@ async function correlateAndStoreRingingEvent(
     did_assignment_id: string | null; attribution_status: string;
     attribution_method: string | null; matched_intent_id: string | null;
   }>();
-  if (existing) return { ...existing, duplicate: true };
-
-  const ringingAtIso = new Date(input.ringing_at).toISOString();
-  let clickId: string | null = null;
-  let clickFlareId: string | null = null;
-  let assignmentId: string | null = null;
-  let matchedIntentId: string | null = null;
-  let attributionStatus = "unmatched";
-  let attributionMethod = "no_verified_click_transport";
-
-  {
-    // With one shared toll-free DID, the browser click ID cannot be carried
-    // over the PSTN call itself. Match only a single, unclaimed phone-click
-    // intent in the preceding ten minutes, and only if no other inbound ring
-    // happened after that intent. Multiple candidates or intervening calls
-    // are deliberately left ambiguous instead of guessing.
-    const windowStart = new Date(Date.parse(ringingAtIso) - 10 * 60 * 1000).toISOString();
-    const windowEnd = new Date(Date.parse(ringingAtIso) + 10 * 1000).toISOString();
-    const candidates = await env.DB.prepare(
-      "SELECT i.intent_id,i.click_id,i.created_at,t.clickflare_click_id FROM call_intents i INNER JOIN traffic_clicks t ON t.click_id=i.click_id WHERE i.status='open' AND i.matched_call_uuid IS NULL AND i.created_at>=? AND i.created_at<=? AND t.clickflare_click_id IS NOT NULL AND t.clickflare_click_id<>'' ORDER BY i.created_at DESC LIMIT 2",
-    ).bind(windowStart, windowEnd).all<{
-      intent_id: string; click_id: string; created_at: string; clickflare_click_id: string;
-    }>();
-
-    if ((candidates.results || []).length > 1) {
-      attributionStatus = "ambiguous";
-      attributionMethod = "multiple_recent_click_intents";
-    } else if ((candidates.results || []).length === 1) {
-      const candidate = candidates.results[0];
-      const interveningCall = await env.DB.prepare(
-        "SELECT call_uuid FROM call_ringing_events WHERE ringing_at>=? AND ringing_at<? AND call_uuid<>? LIMIT 1",
-      ).bind(candidate.created_at, ringingAtIso, input.call_uuid).first<{ call_uuid: string }>();
-
-      if (interveningCall) {
-        attributionStatus = "ambiguous";
-        attributionMethod = "multiple_calls_after_click_intent";
-      } else {
-        await env.DB.prepare(
-          "UPDATE call_intents SET status='candidate',matched_call_uuid=? WHERE intent_id=? AND status='open' AND matched_call_uuid IS NULL",
-        ).bind(input.call_uuid, candidate.intent_id).run();
-        const reserved = await env.DB.prepare(
-          "SELECT intent_id,click_id,status,matched_call_uuid FROM call_intents WHERE intent_id=?",
-        ).bind(candidate.intent_id).first<{
-          intent_id: string; click_id: string; status: string; matched_call_uuid: string | null;
-        }>();
-
-        if (reserved?.status === "candidate" && reserved.matched_call_uuid === input.call_uuid) {
-          clickId = candidate.click_id;
-          clickFlareId = candidate.clickflare_click_id;
-          matchedIntentId = candidate.intent_id;
-          attributionStatus = "candidate";
-          attributionMethod = "single_number_unique_intent_window";
-        } else {
-          attributionStatus = "ambiguous";
-          attributionMethod = "intent_already_reserved";
-        }
-      }
+  if (existing) {
+    if (existing.attribution_status !== "verified") {
+      await env.DB.prepare(
+        "UPDATE call_ringing_events SET click_id=NULL,clickflare_click_id=NULL,did_assignment_id=NULL,matched_intent_id=NULL,attribution_status='unmatched',attribution_method='no_verified_click_transport' WHERE call_uuid=? AND attribution_status<>'verified'",
+      ).bind(input.call_uuid).run();
+      return {
+        ...existing,
+        click_id: null,
+        clickflare_click_id: null,
+        did_assignment_id: null,
+        matched_intent_id: null,
+        attribution_status: "unmatched",
+        attribution_method: "no_verified_click_transport",
+        duplicate: true,
+      };
     }
+    return { ...existing, duplicate: true };
   }
 
+  const ringingAtIso = new Date(input.ringing_at).toISOString();
+  // A shared public DID carries no browser click identifier. A nearby website
+  // intent is not evidence that this PSTN call came from that visitor, even if
+  // it is the only intent in the time window. Keep the accepted ring recorded,
+  // but fail closed until a trusted per-call provider reference is transported.
   await env.DB.prepare(
-    "INSERT INTO call_ringing_events (call_uuid,destination,agent_extension,ringing_at,goal_id,event_type,click_id,attribution_status,attribution_method,matched_intent_id,clickflare_click_id,did_assignment_id) VALUES (?,?,?,?,?,'call_ringing',?,?,?,?,?,?) ON CONFLICT(call_uuid) DO NOTHING",
-  ).bind(
-    input.call_uuid, input.destination, input.agent_extension, ringingAtIso, GOAL_ID,
-    clickId, attributionStatus, attributionMethod, matchedIntentId, clickFlareId, assignmentId,
-  ).run();
+    "INSERT INTO call_ringing_events (call_uuid,destination,agent_extension,ringing_at,goal_id,event_type,click_id,attribution_status,attribution_method,matched_intent_id,clickflare_click_id,did_assignment_id) VALUES (?,?,?,?,?,'call_ringing',NULL,'unmatched','no_verified_click_transport',NULL,NULL,NULL) ON CONFLICT(call_uuid) DO NOTHING",
+  ).bind(input.call_uuid, input.destination, input.agent_extension, ringingAtIso, GOAL_ID).run();
 
   const stored = await env.DB.prepare(
     "SELECT call_uuid,click_id,clickflare_click_id,did_assignment_id,attribution_status,attribution_method,matched_intent_id FROM call_ringing_events WHERE call_uuid=?",
@@ -216,7 +177,6 @@ async function correlateAndStoreRingingEvent(
   }>();
   return { ...stored, duplicate: false };
 }
-
 
 type RingingPostbackResult = {
   sent: boolean;
@@ -276,7 +236,7 @@ async function sendRingingPostback(
 async function retryFailedPostbacks(env: CallTrackerEnv) {
   if (env.TRAFFICSTARS_POSTBACK_ENABLED !== "true" || !env.TRAFFICSTARS_POSTBACK_KEY) return { checked: 0, sent: 0, failed: 0 };
   const due = await env.DB.prepare(
-    "SELECT call_uuid,click_id,attribution_status,attribution_method FROM call_ringing_events WHERE postback_status='failed' AND postback_next_retry_at IS NOT NULL AND postback_next_retry_at<=? AND postback_attempt_count<? ORDER BY postback_next_retry_at ASC LIMIT 25",
+    "SELECT call_uuid,click_id,attribution_status,attribution_method FROM call_ringing_events WHERE postback_status='failed' AND attribution_status='verified' AND attribution_method='signed_call_session' AND postback_next_retry_at IS NOT NULL AND postback_next_retry_at<=? AND postback_attempt_count<? ORDER BY postback_next_retry_at ASC LIMIT 25",
   ).bind(new Date().toISOString(), MAX_POSTBACK_ATTEMPTS).all<{
     call_uuid: string; click_id: string | null; attribution_status: string; attribution_method: string | null;
   }>();
@@ -724,7 +684,7 @@ export default {
         ok: true,
         received: rows.length,
         stored: true,
-        attribution: "candidate_only_time_window",
+        attribution: "verified_reference_only",
         correlated_candidates: correlated,
         ambiguous,
         unmatched,
@@ -763,8 +723,7 @@ export default {
         return json({ error: "invalid_ringing_timestamp" }, 400);
       }
 
-      // Store the first agent-ring event and conservatively reserve one matching click intent.
-      // A time-window candidate remains diagnostic only; an ad conversion requires a verified per-call provider click reference.
+      // Store the first accepted agent-ring event. Never infer click attribution from timestamps.
       const stored = await correlateAndStoreRingingEvent(env, {
         call_uuid: callUuid,
         destination,
@@ -773,7 +732,7 @@ export default {
       });
       const createdAt = validTime(body.created_at) ? body.created_at : ringingAt;
       await env.DB.prepare(
-        "INSERT INTO inbound_calls (call_uuid,click_id,caller_hash,destination,agent_extension,created_at,answered_at,hangup_at,billsec,accepted,acceptance_reason,attribution_status,attribution_method,matched_intent_id,clickflare_click_id,did_assignment_id) VALUES (?,?,NULL,?,?,?,NULL,NULL,0,1,'agent_leg_ringing',?,?,?,?,?) ON CONFLICT(call_uuid) DO UPDATE SET click_id=COALESCE(excluded.click_id,inbound_calls.click_id),destination=excluded.destination,agent_extension=excluded.agent_extension,created_at=COALESCE(inbound_calls.created_at,excluded.created_at),accepted=1,acceptance_reason='agent_leg_ringing',attribution_status=excluded.attribution_status,attribution_method=excluded.attribution_method,matched_intent_id=COALESCE(excluded.matched_intent_id,inbound_calls.matched_intent_id),clickflare_click_id=COALESCE(excluded.clickflare_click_id,inbound_calls.clickflare_click_id),did_assignment_id=COALESCE(excluded.did_assignment_id,inbound_calls.did_assignment_id)",
+        "INSERT INTO inbound_calls (call_uuid,click_id,caller_hash,destination,agent_extension,created_at,answered_at,hangup_at,billsec,accepted,acceptance_reason,attribution_status,attribution_method,matched_intent_id,clickflare_click_id,did_assignment_id) VALUES (?,?,NULL,?,?,?,NULL,NULL,0,1,'agent_leg_ringing',?,?,?,?,?) ON CONFLICT(call_uuid) DO UPDATE SET click_id=CASE WHEN excluded.attribution_status='verified' THEN excluded.click_id ELSE NULL END,destination=excluded.destination,agent_extension=excluded.agent_extension,created_at=COALESCE(inbound_calls.created_at,excluded.created_at),accepted=1,acceptance_reason='agent_leg_ringing',attribution_status=excluded.attribution_status,attribution_method=excluded.attribution_method,matched_intent_id=CASE WHEN excluded.attribution_status='verified' THEN excluded.matched_intent_id ELSE NULL END,clickflare_click_id=CASE WHEN excluded.attribution_status='verified' THEN excluded.clickflare_click_id ELSE NULL END,did_assignment_id=CASE WHEN excluded.attribution_status='verified' THEN excluded.did_assignment_id ELSE NULL END",
       ).bind(
         callUuid, stored?.click_id || null, destination, agentExtension, createdAt,
         stored?.attribution_status || "unmatched", stored?.attribution_method || "no_recent_click_to_call_intent",

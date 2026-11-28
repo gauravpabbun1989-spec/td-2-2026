@@ -20,7 +20,7 @@ The landing page captures both identifiers from the ClickFlare URL:
 - `click_id`: the original TrafficStars click ID carried as ClickFlare External ID
 - `cf_click_id`: the ClickFlare visit ID
 
-A tap on a phone link records a website call-intent event. The shared toll-free number itself does not carry either browser identifier over the telephone network. A unique time-window intent can be retained as a **review-only candidate**, but it is not verified attribution and never creates an advertising conversion.
+A tap on a phone link records a website call-intent event. The shared toll-free number itself does not carry either browser identifier over the telephone network. Timestamp proximity is not used to match a website intent to a PSTN call. A ringing call is stored as `unmatched` unless a trusted per-call provider click/session reference is available. Legacy time-window candidate records are downgraded to `unmatched` and their unverified click IDs are cleared on the next ring delivery.
 
 The legacy `POST /dni/assign` endpoint is disabled and returns HTTP 410. The Worker does not allocate, return, or accept rotating tracking numbers. Legacy D1 assignment tables may remain for database compatibility, but the runtime no longer reads or writes them.
 
@@ -28,9 +28,9 @@ The legacy `POST /dni/assign` endpoint is disabled and returns HTTP 410. The Wor
 
 The Telxio webhook is already enabled at the provider. The authenticated endpoint is `POST /webhook/telxio/{token}`. It stores deduplicated provider event metadata and never creates conversions.
 
-A provider call ID can correlate provider and FreeSWITCH records. It does not prove which website click produced the call unless the webhook also supplies a trustworthy per-call click/session reference that can be linked to both TrafficStars and ClickFlare IDs. Caller ID or timestamp proximity alone is not verified attribution.
+The current webhook intake stores the provider call ID as diagnostic metadata; it does not yet join that ID to the FreeSWITCH call UUID. A provider call ID alone does not prove which website click produced the call. Verified attribution requires a trustworthy per-call click/session reference that can be linked to the TrafficStars and ClickFlare IDs. Caller ID or timestamp proximity alone is not verified attribution.
 
-ClickFlare and TrafficStars postbacks remain disabled. The Worker conversion sender is gated on the explicit verified attribution method `telxio_click_reference`; the existing single-number intent candidate cannot satisfy that gate. No synthetic click IDs or timestamp-only matches are sent as conversions. The current qualified-call payout is **$15**.
+ClickFlare and TrafficStars postbacks are gated by their respective feature flags and verified attribution. ClickFlare requires `attribution_status=verified` with method `telxio_click_reference`; TrafficStars requires `attribution_status=verified` with method `signed_call_session` and goal ID `6487`. The shared-DID timestamp matcher has been removed. No synthetic click IDs, website-intent matches, or timestamp-only matches are sent as conversions. The ClickFlare payout remains **$15** per accepted, verified call; TrafficStars postbacks do not override the campaign payout with a `price` or `value` parameter.
 
 ## Bindings and secrets
 
@@ -45,4 +45,4 @@ Do not rotate or replace existing secrets as part of this code change.
 
 ## Telxio verification still required
 
-The next naturally occurring inbound call should be used to verify that the webhook reaches the Worker and that the provider call identifier can be matched to a stable FreeSWITCH SIP call identifier. Do not place a test call. The provider must also expose a reliable per-call browser-click/session reference before paid-click attribution can be verified. Until then, calls can be counted as landed at the internal agent-ring event, but they remain unattributed for advertising conversions.
+On the next naturally occurring inbound call, inspect the actual Telxio webhook payload and compare its provider call ID with the stable FreeSWITCH call UUID. Do not place a test call. Confirm whether Telxio exposes a provider-generated per-call browser-click/session reference and how it is authenticated before implementing any mapping. Until that transport is verified, calls can be counted as landed at the internal agent-ring event, but remain unattributed for advertising conversions. Do not enable postbacks or deploy this change without explicit approval.
